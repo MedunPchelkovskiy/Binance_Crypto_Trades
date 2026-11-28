@@ -28,7 +28,7 @@ def check_data():
 
 # Hard stop at 45 min: the logic stops itself after 40 (MAX_RUNTIME_SEC),
 # this is the safety net before the next hourly run.
-@task(execution_timeout=timedelta(minutes=45))
+@task(execution_timeout=timedelta(minutes=45), retries=1, retry_delay=timedelta(minutes=2))
 def process_ranges(ranges, run_id=None):
     ranges = cap_ranges(ranges, MAX_IDS)
     # Gap detection, filling and watermark moves all happen inside, chunk by chunk.
