@@ -1,11 +1,11 @@
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from confluent_kafka.serialization import SerializationContext, MessageField
 from decouple import config
 
-from airflow.sdk import dag, task
 import backfill_logic
+from airflow.sdk import dag, task
 from clients.clickhouse_clients import get_clickhouse_client
 from clients.kafka_clients import get_avro_serializer, get_producer
 from ingestion.validation import Trade
@@ -14,6 +14,17 @@ SYMBOLS = ["bnbusdt", "btcusdt", "ethusdt"]
 TOPIC = "trade_streams_avro_dev"
 # 0 = без лимит. За тест: колко id-та най-много да се гледат на symbol за един run.
 MAX_IDS = config("BACKFILL_MAX_IDS", default=0, cast=int)
+MAX_RUNTIME_SEC = 2400  # keep below the DAG interval, avoid dag overlap
+
+
+def seconds_until_next_hour():
+    now = datetime.now(timezone.utc)
+    next_hour = now.replace(
+        minute=0, second=0, microsecond=0
+    ) + timedelta(hours=1)
+
+    return (next_hour - now).total_seconds()
+
 
 def cap_ranges(ranges, max_ids):
     if not max_ids:
@@ -31,6 +42,14 @@ def check_data():
 @task(execution_timeout=timedelta(minutes=45), retries=1, retry_delay=timedelta(minutes=2))
 def process_ranges(ranges, run_id=None):
     ranges = cap_ranges(ranges, MAX_IDS)
+    runtime = max(
+        0,
+        min(
+            MAX_RUNTIME_SEC,
+            seconds_until_next_hour() - 60,
+        ),
+    )
+
     # Gap detection, filling and watermark moves all happen inside, chunk by chunk.
     avro_serializer = get_avro_serializer()
 
@@ -38,7 +57,7 @@ def process_ranges(ranges, run_id=None):
         return avro_serializer(trade, SerializationContext(TOPIC, MessageField.VALUE))
 
     stats = backfill_logic.process_ranges(
-        get_clickhouse_client(), get_producer(), serialize, TOPIC, Trade, ranges, run_id
+        get_clickhouse_client(), get_producer(), serialize, TOPIC, Trade, ranges, run_id, max_runtime_sec=runtime
     )
     if stats["rate_limited"]:
         logging.warning(
@@ -62,7 +81,6 @@ def binance_agg_trades_backfill():
 
 
 binance_agg_trades_backfill()
-
 
 # Rebuild Airflow image - backfill test 25.11
 # Ensure latest DAG and clients are deployed

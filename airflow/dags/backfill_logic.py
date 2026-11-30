@@ -1,7 +1,9 @@
+import datetime
 import logging
 import time
 
 import requests
+from pendulum import now
 
 # ---------------------------------------------------------------------------
 # Binance rate limits
@@ -28,7 +30,6 @@ RATE_LIMIT_CODES = (418, 429)
 # Backfill settings
 # ---------------------------------------------------------------------------
 CHUNK_SIZE = 50_000  # max id span of one chunk
-MAX_RUNTIME_SEC = 2400  # keep below the DAG interval
 
 # Trades newer than this may still be in Kafka/consumer buffers,
 # so a "missing" id there is lag, not a real gap.
@@ -605,7 +606,7 @@ def split_into_chunks(ranges, chunk_size):
 
 def process_ranges(client, producer, serialize, topic, model, ranges, run_id, *,
                    http_get=requests.get, sleep=time.sleep, clock=time.monotonic,
-                   chunk_size=CHUNK_SIZE, max_runtime_sec=MAX_RUNTIME_SEC,
+                   chunk_size=CHUNK_SIZE, max_runtime_sec,
                    verify_interval_sec=15, verify_attempts=6):
     """Per chunk: find gaps -> fetch -> validate -> publish -> verify -> move watermark.
 
@@ -617,6 +618,7 @@ def process_ranges(client, producer, serialize, topic, model, ranges, run_id, *,
     """
     started = clock()
     deadline = started + max_runtime_sec
+
     stats = {"chunks_done": 0, "gaps_found": 0, "published": 0, "rejected": 0,
              "remaining_gaps": 0, "stopped_by_time": False,
              "rate_limited": False, "retry_after_sec": None,
@@ -628,7 +630,7 @@ def process_ranges(client, producer, serialize, topic, model, ranges, run_id, *,
         if symbol in blocked:
             continue
         # Checked between chunks, never inside one.
-        if clock() - started >= max_runtime_sec:
+        if clock() >= deadline:
             stats["stopped_by_time"] = True
             break
 
