@@ -50,14 +50,14 @@ def env(ch, monkeypatch):
     yield SimpleNamespace(ch=ch, server=server, producer=IngestingProducer(ch), sleeps=[])
     server.stop()
 
-
 def run_backfill(env, run_id="run-1", **kwargs):
+    kwargs.setdefault("max_runtime_sec", 2400)
     ranges = check_data(env.ch, [SYMBOL.lower()])
-    return process_ranges(
-        env.ch, env.producer, lambda t: json.dumps(t).encode(), "trade_streams_avro_dev",
-        Trade, ranges, run_id,
-        http_get=requests.get, sleep=env.sleeps.append, chunk_size=CHUNK, **kwargs,
-    )
+    return process_ranges( env.ch, env.producer, lambda t: json.dumps(t).encode(),
+                           "trade_streams_avro_dev", Trade, ranges,
+                           run_id, http_get=requests.get, sleep=env.sleeps.append,
+                           chunk_size=CHUNK, **kwargs,
+                           )
 
 
 def bronze_ids(env):
