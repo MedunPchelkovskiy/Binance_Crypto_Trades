@@ -71,6 +71,7 @@ def rng(symbol="BNBUSDT", f=1, t=10):
 
 def run(client, producer, ranges, http_get, chunk_size=10, **kw):
     kw.setdefault("sleep", lambda s: None)
+    kw.setdefault("max_runtime_sec", 2400)
     return process_ranges(
         client, producer, lambda t: b"x", "topic", Trade, ranges, "run-1",
         http_get=http_get, chunk_size=chunk_size, **kw,
