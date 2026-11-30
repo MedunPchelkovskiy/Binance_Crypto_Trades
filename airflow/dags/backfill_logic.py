@@ -1,9 +1,7 @@
-import datetime
 import logging
 import time
 
 import requests
-from pendulum import now
 
 # ---------------------------------------------------------------------------
 # Binance rate limits
@@ -228,12 +226,12 @@ def seconds_to_window_end(clock=time.time):
 
 
 def acquire_request_weight(
-    weight,
-    sleep=time.sleep,
-    clock=time.time,
-    http_get=requests.get,
-    deadline=None,
-    mono=time.monotonic,
+        weight,
+        sleep=time.sleep,
+        clock=time.time,
+        http_get=requests.get,
+        deadline=None,
+        mono=time.monotonic,
 ):
     """Reserves `weight` in the current minute, or waits for the next window.
 
@@ -258,7 +256,7 @@ def acquire_request_weight(
         reset_weight_window(server_now)
 
         effective_weight = (
-            rate_limit_state["reported_weight"] + rate_limit_state["pending_weight"]
+                rate_limit_state["reported_weight"] + rate_limit_state["pending_weight"]
         )
 
         if effective_weight + weight <= REQUEST_WEIGHT_BUDGET:
@@ -319,13 +317,13 @@ def _sleep_within_deadline(delay, sleep, deadline, clock):
 
 
 def guarded_get(
-    url,
-    params,
-    http_get=requests.get,
-    sleep=time.sleep,
-    deadline=None,
-    clock=time.monotonic,
-    wall_clock=time.time,
+        url,
+        params,
+        http_get=requests.get,
+        sleep=time.sleep,
+        deadline=None,
+        clock=time.monotonic,
+        wall_clock=time.time,
 ):
     """GET with weight budgeting and reaction to Binance errors.
 
