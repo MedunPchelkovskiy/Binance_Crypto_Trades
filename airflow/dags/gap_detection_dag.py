@@ -5,6 +5,7 @@ from confluent_kafka.serialization import SerializationContext, MessageField
 from decouple import config
 
 import backfill_logic
+import requests
 from airflow.sdk import dag, task
 from clients.clickhouse_clients import get_clickhouse_client
 from clients.kafka_clients import get_avro_serializer, get_producer
@@ -56,13 +57,19 @@ def process_ranges(ranges, run_id=None):
     def serialize(trade):
         return avro_serializer(trade, SerializationContext(TOPIC, MessageField.VALUE))
 
-    stats = backfill_logic.process_ranges(
-        get_clickhouse_client(), get_producer(), serialize, TOPIC, Trade, ranges, run_id, max_runtime_sec=runtime
-    )
+    with requests.Session() as session:
+        stats = backfill_logic.process_ranges(
+            get_clickhouse_client(), get_producer(),
+            serialize, TOPIC, Trade, ranges, run_id,
+            max_runtime_sec=runtime, http_get=session.get,
+        )
+
     if stats["rate_limited"]:
         logging.warning(
-            "Binance rate limit hit, stopping. Retry-After: %s", stats["retry_after_sec"]
+            "Binance rate limit hit, stopping. Retry-After: %s",
+            stats["retry_after_sec"],
         )
+
     logging.info("Backfill stats: %s", stats)
     return stats
 
