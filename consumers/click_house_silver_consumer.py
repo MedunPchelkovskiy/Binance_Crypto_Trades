@@ -23,6 +23,7 @@ from prometheus_client import start_http_server
 
 from clients.clickhouse_clients import get_clickhouse_client
 from clients.kafka_clients import get_consumer, get_avro_deserializer
+from consumers.dedup import drop_existing
 from consumers.dlq import send_to_dlq
 from monitoring.logging_config import setup_logging
 from monitoring.metrics_measurement import measure_batch
@@ -41,6 +42,12 @@ BATCH_SIZE = 500
 BATCH_TIMEOUT_SEC = 30
 
 CLICKHOUSE_TABLE = "binance_agg_trades_silver"
+
+# Used by the duplicate check; trade_time is in the primary key.
+TIME_FILTER = (
+    "trade_time BETWEEN fromUnixTimestamp64Milli({t_min:Int64}, 'UTC') "
+    "AND fromUnixTimestamp64Milli({t_max:Int64}, 'UTC')"
+)
 
 COLUMN_NAMES = [
     "event_type",
@@ -87,7 +94,14 @@ def write_batch_to_clickhouse(clickhouse_client, records):
     """Inserts a batch of transformed records into Silver."""
 
     batch_insert_start = time.monotonic()
-    rows = [record_to_row(r) for r, _ in records]
+    batch = [r for r, _ in records]
+    new_records = drop_existing(
+        clickhouse_client, CLICKHOUSE_TABLE, batch,
+        symbol_col="symbol", id_col="agg_trade_id", time_filter=TIME_FILTER,
+    )
+    if len(new_records) < len(batch):
+        logger.warning("Dropped %s duplicate trades before insert", len(batch) - len(new_records))
+    rows = [record_to_row(r) for r in new_records]
 
     clickhouse_client.insert(
         CLICKHOUSE_TABLE,

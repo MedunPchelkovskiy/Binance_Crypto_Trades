@@ -23,6 +23,7 @@ from confluent_kafka.serialization import SerializationContext, MessageField
 
 from clients.kafka_clients import get_avro_deserializer, get_consumer
 from clients.clickhouse_clients import get_clickhouse_client
+from consumers.dedup import drop_existing
 from consumers.dlq import send_to_dlq
 from monitoring.logging_config import setup_logging
 from monitoring.metrics_measurement import measure_batch
@@ -43,6 +44,9 @@ CLICKHOUSE_TABLE = "binance_agg_trades_bronze"
 # Column order must match the INSERT below and the table schema
 COLUMN_NAMES = ["e", "E", "s", "a", "p", "q", "f", "l", "T", "m", "M"]
 
+# Used by the duplicate check; T is part of the primary key (s, T).
+TIME_FILTER = "T BETWEEN {t_min:Int64} AND {t_max:Int64}"
+
 def record_to_row(record):
     """Maps a deserialized Avro record (dict) to a row tuple matching COLUMN_NAMES."""
     return tuple(record[col] for col in COLUMN_NAMES)
@@ -50,7 +54,14 @@ def record_to_row(record):
 
 def write_batch_to_clickhouse(clickhouse_client, records):
     """Inserts a batch of records into ClickHouse."""
-    rows = [record_to_row(r) for r, _ in records]
+    batch = [r for r, _ in records]
+    new_records = drop_existing(
+        clickhouse_client, CLICKHOUSE_TABLE, batch,
+        symbol_col="s", id_col="a", time_filter=TIME_FILTER,
+    )
+    if len(new_records) < len(batch):
+        logger.warning("Dropped %s duplicate trades before insert", len(batch) - len(new_records))
+    rows = [record_to_row(r) for r in new_records]
     clickhouse_client.insert(CLICKHOUSE_TABLE, rows, column_names=COLUMN_NAMES)
     logger.info(f"Inserted batch into ClickHouse: {len(rows)} rows")
 
