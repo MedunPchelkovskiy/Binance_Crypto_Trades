@@ -287,7 +287,7 @@ def test_invalid_message_goes_to_dlq_and_consumer_keeps_running(monkeypatch, top
     assert payload["original_message"] == b"not-an-avro-message".hex()
 
 
-@pytest.mark.xfail(reason="silver idempotency (dedup before insert) not implemented yet", strict=False)
+
 def test_duplicate_trade_id_is_stored_once(monkeypatch, topic, symbol, ch_client):
     """At-least-once delivery can repeat a message; silver must not double-count it."""
     from consumers import click_house_silver_consumer as silver

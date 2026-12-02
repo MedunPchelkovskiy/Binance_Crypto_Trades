@@ -278,3 +278,6 @@ def main(stop_event=None):
 if __name__ == "__main__":
     start_http_server(8005, addr="0.0.0.0")
     main()
+
+
+    # just for rebuild initiation
