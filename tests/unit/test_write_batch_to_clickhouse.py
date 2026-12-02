@@ -5,10 +5,10 @@ import pytest
 from consumers import click_house_silver_consumer as consumer_module
 
 
-def make_valid_record():
+def make_valid_record(a=1):
     return {
-        "e": "aggTrade", "E": 1789215829640, "s": "BNBUSDT", "a": 1,
-        "p": "736.01000000", "q": "0.52400000", "f": 1, "l": 1,
+        "e": "aggTrade", "E": 1789215829640, "s": "BNBUSDT", "a": a,
+        "p": "736.01000000", "q": "0.52400000", "f": a, "l": a,
         "T": 1789215829639, "m": False, "M": True,
     }
 
@@ -85,11 +85,30 @@ def test_write_batch_multiple_records_counter_matches_batch_size():
          patch.object(consumer_module, "batch_clickhouse_insert_duration"):
 
         records = [
-            (make_valid_record(), 1789215829700),
-            (make_valid_record(), 1789215829800),
-            (make_valid_record(), 1789215829900),
+            (make_valid_record(1), 1789215829700),
+            (make_valid_record(2), 1789215829800),
+            (make_valid_record(3), 1789215829900),
         ]
 
         consumer_module.write_batch_to_clickhouse(mock_client, records)
 
         mock_counter.inc.assert_called_once_with(3)
+
+# --- Duplicates: ids already in the table and repeats in the batch are not inserted ---
+def test_write_batch_drops_existing_and_repeated_trades():
+    mock_client = MagicMock()
+    mock_client.query.return_value = MagicMock(result_rows=[(2,)])  # id 2 is already stored
+    with patch.object(consumer_module, "clickhouse_records_counter") as mock_counter, \
+         patch.object(consumer_module, "batch_clickhouse_insert_duration"):
+
+        records = [
+            (make_valid_record(1), 1789215829700),
+            (make_valid_record(2), 1789215829800),
+            (make_valid_record(1), 1789215829900),  # repeat inside the batch
+        ]
+
+        consumer_module.write_batch_to_clickhouse(mock_client, records)
+
+        inserted = mock_client.insert.call_args.args[1]
+        assert [row[consumer_module.COLUMN_NAMES.index("agg_trade_id")] for row in inserted] == [1]
+        mock_counter.inc.assert_called_once_with(1)
