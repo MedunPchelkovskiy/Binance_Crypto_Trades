@@ -310,12 +310,19 @@ def test_scan_layers_are_independent(monkeypatch):
 
 def test_fetch_ledger_maps_rows_to_dicts_and_passes_params():
     last = datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
-    c = client_with_rows(("BTCUSDT", "bronze", 1, 5, "open", 2, FOUND, last))
+    found_micros = int(FOUND.timestamp() * 1_000_000)
+    c = client_with_rows(("BTCUSDT", "bronze", 1, 5, "open", 2, found_micros, last))
     rows = fetch_ledger(c, ["BTCUSDT"], ["open"], 600)
     assert rows == [{"symbol": "BTCUSDT", "layer": "bronze", "from_id": 1, "to_id": 5,
                      "status": "open", "retries": 2, "found_at": FOUND}]
     assert c.query.call_args.kwargs["parameters"] == {
         "symbols": ["BTCUSDT"], "statuses": ["open"], "age": 600}
+
+
+def test_micros_to_datetime_is_exact_and_utc_aware():
+    dt = verify_logic.micros_to_datetime(1_767_225_600_123_456)
+    assert dt == datetime(2026, 1, 1, 0, 0, 0, 123456, tzinfo=timezone.utc)
+    assert dt.tzinfo is not None
 
 
 def test_fetch_verified_returns_symbol_to_marker():

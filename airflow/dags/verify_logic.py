@@ -1,5 +1,5 @@
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import requests
 
@@ -36,6 +36,15 @@ ALERT_OPEN_HOURS = 3
 
 def upper_symbols(symbols):
     return [s.upper() for s in symbols]  # tables store BNBUSDT, the DAG uses bnbusdt
+
+
+def micros_to_datetime(micros):
+    """Epoch microseconds -> UTC-aware datetime, exact (no float rounding).
+
+    found_at is read as an epoch and written back as an aware datetime, so the
+    value does not shift by the time zone difference between client and server.
+    """
+    return datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(microseconds=micros)
 
 
 # ---------------------------------------------------------------------------
@@ -185,7 +194,7 @@ def fetch_ledger(client, symbols, statuses, min_age_sec=0):
         SELECT symbol, layer, from_id, to_id,
                argMax(status, updated_at)         AS st,
                argMax(retry_count, updated_at)    AS retries,
-               min(found_at)                      AS first_found,
+               toUnixTimestamp64Micro(min(found_at)) AS first_found,
                max(updated_at)                    AS last_update
         FROM {LEDGER_TABLE}
         WHERE symbol IN {{symbols:Array(String)}}
@@ -197,7 +206,7 @@ def fetch_ledger(client, symbols, statuses, min_age_sec=0):
     )
     return [
         {"symbol": symbol, "layer": layer, "from_id": from_id, "to_id": to_id,
-         "status": st, "retries": retries, "found_at": first_found}
+         "status": st, "retries": retries, "found_at": micros_to_datetime(first_found)}
         for symbol, layer, from_id, to_id, st, retries, first_found, _ in result.result_rows
     ]
 
