@@ -3,6 +3,10 @@ import time
 
 import requests
 
+from ledger_common import (
+    LEDGER_COLUMNS, LEDGER_TABLE, MAX_RETRIES, merge_ranges, micros_to_datetime,
+)
+
 # ---------------------------------------------------------------------------
 # Binance rate limits
 # ---------------------------------------------------------------------------
@@ -28,6 +32,8 @@ RATE_LIMIT_CODES = (418, 429)
 # Backfill settings
 # ---------------------------------------------------------------------------
 CHUNK_SIZE = 50_000  # max id span of one chunk
+# Share of the run time reserved for open ledger ranges; the rest is for the watermark.
+PRIORITY_SHARE = 0.5
 
 # Trades newer than this may still be in Kafka/consumer buffers,
 # so a "missing" id there is lag, not a real gap.
@@ -73,6 +79,33 @@ def fetch_watermarks(client, symbols):
         parameters={"symbols": symbols},
     )
     return {s: wm for s, wm in result.result_rows}
+
+
+def fetch_open_ranges(client, symbols):
+    """Latest version of each ledger range that is still `open`, oldest first."""
+    result = client.query(
+        f"""
+        SELECT symbol, layer, from_id, to_id,
+               argMax(status, updated_at)            AS st,
+               argMax(retry_count, updated_at)       AS retries,
+               toUnixTimestamp64Micro(min(found_at)) AS first_found
+        FROM {LEDGER_TABLE}
+        WHERE symbol IN {{symbols:Array(String)}}
+        GROUP BY symbol, layer, from_id, to_id
+        HAVING st = 'open'
+        ORDER BY first_found, symbol, from_id
+        """,
+        parameters={"symbols": symbols},
+    )
+    return [
+        {"symbol": symbol, "layer": layer, "from_id": from_id, "to_id": to_id,
+         "retries": retries, "found_at": micros_to_datetime(first_found)}
+        for symbol, layer, from_id, to_id, _, retries, first_found in result.result_rows
+    ]
+
+
+def check_open_ranges(client, symbols):
+    return fetch_open_ranges(client, [s.upper() for s in symbols])
 
 
 def compute_check_ranges(symbols, bounds, watermarks):
@@ -131,6 +164,29 @@ def find_missing_ranges(ids, from_id, to_id):
     if expected <= to_id:
         gaps.append((expected, to_id))
     return gaps
+
+
+BRONZE_TRADE_COLUMNS = ["e", "E", "s", "a", "p", "q", "f", "l", "T", "m", "M"]
+
+
+def fetch_bronze_trades(client, symbol, from_id, to_id):
+    """Trades already in bronze for the range, in the stream message shape.
+
+    Used to publish a silver-only gap again without asking Binance.
+    """
+    cols = ", ".join(BRONZE_TRADE_COLUMNS)
+    result = client.query(
+        f"""
+        SELECT {cols}
+        FROM trades.binance_agg_trades_bronze
+        WHERE s = {{symbol:String}}
+          AND a BETWEEN {{from_id:Int64}} AND {{to_id:Int64}}
+        ORDER BY a
+        LIMIT 1 BY a
+        """,
+        parameters={"symbol": symbol, "from_id": from_id, "to_id": to_id},
+    )
+    return [dict(zip(BRONZE_TRADE_COLUMNS, row)) for row in result.result_rows]
 
 
 def find_gaps(client, ranges):
@@ -590,6 +646,8 @@ def verify_backfill(client, ranges, gaps, written, run_id,
 def split_into_chunks(ranges, chunk_size):
     """Pure function: cuts each checked range into ascending chunks of <= chunk_size ids.
 
+    Extra fields of a range (layer, retries, ...) are copied to its chunks.
+
     A chunk is the unit of find gaps -> fetch -> publish -> verify -> watermark.
     """
     chunks = []
@@ -597,16 +655,154 @@ def split_into_chunks(ranges, chunk_size):
         start = r["from_id"]
         while start <= r["to_id"]:
             end = min(r["to_id"], start + chunk_size - 1)
-            chunks.append({"symbol": r["symbol"], "from_id": start, "to_id": end})
+            chunks.append({**r, "from_id": start, "to_id": end})
             start = end + 1
     return chunks
+
+
+def _ledger_row(lr, span, status, retries, reason, run_id):
+    return [lr["symbol"], lr["layer"], span[0], span[1], status, retries, reason,
+            run_id, lr["found_at"]]
+
+
+def plan_ledger_updates(lr, remaining, done_to, run_id, max_retries=MAX_RETRIES):
+    """Pure function: ledger rows to write for one open range, in write order.
+
+    done_to = last id of the fully processed chunks (from_id - 1 = none).
+    - nothing missing, nothing left -> `filled`
+    - no progress at all            -> same range again, retry + 1
+    - otherwise                     -> remainders `open` (retry + 1) and the
+      untouched tail `open` (same retry), then the old range `partial`.
+    New rows come first, so a gap is never left unrecorded.
+    """
+    if done_to < lr["from_id"]:
+        return []  # no chunk was processed: the range stays open as it is
+    span = (lr["from_id"], lr["to_id"])
+    pieces = merge_ranges([(g["from_id"], g["to_id"]) for g in remaining])
+    tail = (done_to + 1, lr["to_id"]) if done_to < lr["to_id"] else None
+
+    if not pieces and tail is None:
+        return [_ledger_row(lr, span, "filled", lr["retries"], "", run_id)]
+
+    retries = lr["retries"] + 1
+    status = "unfillable" if retries >= max_retries else "open"
+    if pieces == [span]:
+        return [_ledger_row(lr, span, status, retries, "still_missing_after_backfill", run_id)]
+
+    rows = [_ledger_row(lr, p, status, retries, f"remainder_of:{span[0]}-{span[1]}", run_id)
+            for p in pieces]
+    if tail is not None:
+        rows.append(_ledger_row(lr, tail, "open", lr["retries"],
+                                f"tail_of:{span[0]}-{span[1]}", run_id))
+    rows.append(_ledger_row(lr, span, "partial", lr["retries"], "", run_id))
+    return rows
+
+
+def _mark_rate_limited(stats, error):
+    stats["rate_limited"] = True
+    stats["retry_after_sec"] = get_header(error.response.headers, "Retry-After")
+    stats["rate_limit_status"] = error.response.status_code
+
+
+def _run_chunk(client, producer, serialize, topic, model, chunk, *, silver,
+               http_get, sleep, clock, chunk_size, deadline,
+               verify_interval_sec, verify_attempts):
+    """One chunk: find gaps -> fetch -> validate -> publish -> verify.
+
+    A silver chunk is the gap itself: its trades are read from bronze and
+    published again, the bronze consumer drops them, silver inserts them.
+    Ids missing in bronze stay remaining (bronze has its own ledger ranges).
+    Returns status ok / rate_limited / timeout plus the counters.
+    """
+    window = [chunk]
+    if silver:
+        # The ids exist in bronze, only silver lacks them: no Binance call.
+        gaps = [{"symbol": chunk["symbol"], "from_id": chunk["from_id"],
+                 "to_id": chunk["to_id"]}]
+        trades = fetch_bronze_trades(client, chunk["symbol"],
+                                     chunk["from_id"], chunk["to_id"])
+    else:
+        gaps = find_gaps(client, window)
+        if not gaps:
+            return {"status": "ok", "gaps": [], "valid": [], "invalid": [],
+                    "remaining": []}
+        try:
+            trades = get_binance_data(gaps, http_get=http_get, max_trades=chunk_size,
+                                      sleep=sleep, deadline=deadline, clock=clock)
+        except requests.HTTPError as e:
+            if not is_rate_limited(e):
+                raise
+            return {"status": "rate_limited", "error": e}
+        except TimeoutError:
+            return {"status": "timeout"}
+
+    valid, invalid = validate_trades(trades, model)
+    publish_trades(valid, producer, serialize, topic)
+
+    if silver:
+        # Silver is not read here: what was not republished stays missing.
+        missing = find_missing_ranges([t["a"] for t in valid],
+                                      chunk["from_id"], chunk["to_id"])
+        remaining = [{"symbol": chunk["symbol"], "from_id": f, "to_id": t}
+                     for f, t in missing]
+    elif valid:
+        remaining = wait_for_silver(client, window, sleep, verify_interval_sec,
+                                    verify_attempts, deadline=deadline, clock=clock)
+    else:
+        remaining = find_gaps(client, window)
+    return {"status": "ok", "gaps": gaps, "valid": valid, "invalid": invalid,
+            "remaining": remaining}
+
+
+def process_ledger_ranges(client, producer, serialize, topic, model, ledger_ranges,
+                          run_id, stats, *, deadline, **run_kwargs):
+    """Priority phase: open ledger ranges, chunk by chunk, own deadline.
+
+    Results of all chunks of a range are collected and the ledger is written
+    once per range. A range cut short by time keeps its unprocessed tail open.
+    """
+    clock = run_kwargs["clock"]
+    for lr in ledger_ranges:
+        if clock() >= deadline:
+            break
+        remaining_all, done_to, stop = [], lr["from_id"] - 1, None
+        for chunk in split_into_chunks([lr], run_kwargs["chunk_size"]):
+            if clock() >= deadline:
+                stop = "time"
+                break
+            res = _run_chunk(client, producer, serialize, topic, model, chunk,
+                             silver=lr["layer"] == "silver", deadline=deadline,
+                             **run_kwargs)
+            if res["status"] == "rate_limited":
+                _mark_rate_limited(stats, res["error"])
+                stop = "rate"
+                break
+            if res["status"] == "timeout":
+                stop = "time"
+                break
+            remaining_all.extend(res["remaining"])
+            done_to = chunk["to_id"]
+            stats["ledger_chunks_done"] += 1
+            stats["published"] += len(res["valid"])
+            stats["rejected"] += len(res["invalid"])
+
+        rows = plan_ledger_updates(lr, remaining_all, done_to, run_id)
+        if rows:
+            client.insert(LEDGER_TABLE, rows, column_names=LEDGER_COLUMNS)
+        if stop is None:
+            stats["ledger_ranges_done"] += 1
+        else:
+            break
 
 
 def process_ranges(client, producer, serialize, topic, model, ranges, run_id, *,
                    http_get=requests.get, sleep=time.sleep, clock=time.monotonic,
                    chunk_size=CHUNK_SIZE, max_runtime_sec,
-                   verify_interval_sec=15, verify_attempts=6):
-    """Per chunk: find gaps -> fetch -> validate -> publish -> verify -> move watermark.
+                   verify_interval_sec=15, verify_attempts=6,
+                   ledger_ranges=None, priority_share=PRIORITY_SHARE):
+    """1) open ledger ranges (up to priority_share of the runtime),
+    2) watermark ranges: per chunk find gaps -> fetch -> validate -> publish
+    -> verify -> move watermark.
 
     A chunk with no gaps still moves the watermark to its end: find_gaps has
     just scanned the whole chunk, so empty result = proven complete.
@@ -620,7 +816,20 @@ def process_ranges(client, producer, serialize, topic, model, ranges, run_id, *,
     stats = {"chunks_done": 0, "gaps_found": 0, "published": 0, "rejected": 0,
              "remaining_gaps": 0, "stopped_by_time": False,
              "rate_limited": False, "retry_after_sec": None,
-             "rate_limit_status": None}
+             "rate_limit_status": None,
+             "ledger_ranges_total": len(ledger_ranges or []),
+             "ledger_ranges_done": 0, "ledger_chunks_done": 0}
+    run_kwargs = dict(http_get=http_get, sleep=sleep, clock=clock,
+                      chunk_size=chunk_size, verify_interval_sec=verify_interval_sec,
+                      verify_attempts=verify_attempts)
+
+    if ledger_ranges:
+        process_ledger_ranges(
+            client, producer, serialize, topic, model, ledger_ranges, run_id, stats,
+            deadline=started + priority_share * max_runtime_sec, **run_kwargs)
+        if stats["rate_limited"]:
+            return stats  # the limit is shared: no watermark work either
+
     blocked = set()  # symbol with an unfilled gap: later chunks must not move its watermark
 
     for chunk in split_into_chunks(ranges, chunk_size):
@@ -632,37 +841,18 @@ def process_ranges(client, producer, serialize, topic, model, ranges, run_id, *,
             stats["stopped_by_time"] = True
             break
 
+        res = _run_chunk(client, producer, serialize, topic, model, chunk,
+                         silver=False, deadline=deadline, **run_kwargs)
+        if res["status"] == "rate_limited":
+            _mark_rate_limited(stats, res["error"])
+            break
+        if res["status"] == "timeout":
+            stats["stopped_by_time"] = True
+            break
+        gaps, valid, invalid, remaining = (
+            res["gaps"], res["valid"], res["invalid"], res["remaining"])
+
         window = [chunk]
-        gaps = find_gaps(client, window)  # only this chunk's ids are loaded in memory
-        valid, invalid = [], []
-
-        if gaps:
-            try:
-                trades = get_binance_data(gaps, http_get=http_get,
-                                          max_trades=chunk_size, sleep=sleep,
-                                          deadline=deadline, clock=clock)
-            except requests.HTTPError as e:
-                if not is_rate_limited(e):
-                    raise
-                stats["rate_limited"] = True
-                stats["retry_after_sec"] = get_header(e.response.headers, "Retry-After")
-                stats["rate_limit_status"] = e.response.status_code
-                break
-            except TimeoutError:
-                stats["stopped_by_time"] = True
-                break
-            valid, invalid = validate_trades(trades, model)
-            publish_trades(valid, producer, serialize, topic)
-
-            if valid:
-                remaining = wait_for_silver(client, window, sleep,
-                                            verify_interval_sec, verify_attempts,
-                                            deadline=deadline, clock=clock)
-            else:
-                remaining = find_gaps(client, window)
-        else:
-            remaining = []  # nothing missing: watermark goes to the chunk end
-
         watermarks = compute_new_watermarks(window, remaining)
         save_watermarks(client, watermarks, gaps, remaining, run_id)
 

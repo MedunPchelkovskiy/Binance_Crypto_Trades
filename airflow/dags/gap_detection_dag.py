@@ -38,10 +38,16 @@ def check_data():
     return backfill_logic.check_data(get_clickhouse_client(), SYMBOLS)
 
 
+# Open ranges from gap_ledger (written by the verify DAG): processed first.
+@task
+def check_open():
+    return backfill_logic.check_open_ranges(get_clickhouse_client(), SYMBOLS)
+
+
 # Hard stop at 45 min: the logic stops itself after 40 (MAX_RUNTIME_SEC),
 # this is the safety net before the next hourly run.
 @task(execution_timeout=timedelta(minutes=45), retries=1, retry_delay=timedelta(minutes=2))
-def process_ranges(ranges, run_id=None):
+def process_ranges(ranges, open_ranges, run_id=None):
     ranges = cap_ranges(ranges, MAX_IDS)
     runtime = max(
         0,
@@ -62,6 +68,7 @@ def process_ranges(ranges, run_id=None):
             get_clickhouse_client(), get_producer(),
             serialize, TOPIC, Trade, ranges, run_id,
             max_runtime_sec=runtime, http_get=session.get,
+            ledger_ranges=open_ranges,
         )
 
     if stats["rate_limited"]:
@@ -84,7 +91,8 @@ def process_ranges(ranges, run_id=None):
 )
 def binance_agg_trades_backfill():
     ranges = check_data()
-    process_ranges(ranges)
+    open_ranges = check_open()
+    process_ranges(ranges, open_ranges)
 
 
 binance_agg_trades_backfill()
