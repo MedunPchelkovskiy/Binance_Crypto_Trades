@@ -4,12 +4,12 @@ Bronze layer consumer.
 
 Reads trade messages from Kafka (Avro, wire format with Schema Registry),
 buffers them into batches, and writes them to MinIO as standard
-Avro Object Container Files (self-describing—the schema is embedded
+Avro Object Container Files (self-describing - the schema is embedded
 in the file; downstream readers do not need the Schema Registry).
 
-Partitioning by date/time: bronze/dt=YYYY-MM-DD/hour=HH/<uuid>.avro
+Partitioning by date/hour: bronze/dt=YYYY-MM-DD/hour=HH/<uuid>.avro
 
-Manual offset commit—only after a successful write to MinIO. If the write
+Manual offset commit - only after a successful write to MinIO. If the write
 fails, the messages are re-consumed on the next startup (at-least-once).
 """
 
@@ -22,7 +22,7 @@ import uuid
 from datetime import datetime, timezone
 
 import fastavro
-from confluent_kafka import KafkaException
+from confluent_kafka import KafkaException, TopicPartition
 from confluent_kafka.serialization import SerializationContext, MessageField
 from prometheus_client import start_http_server
 
@@ -34,15 +34,15 @@ from monitoring.prometheus_metrics import batch_to_minio_counter, last_batch_tim
     batch_wait_seconds, batch_duration_seconds
 from schemas.trade_schema import AVRO_TRADE_SCHEMA
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("bronze_minio_consumer")
 
 # --- Configuration ---
 
 TOPIC = "trade_streams_avro_dev"
 CONSUMER_GROUP = "bronze-consumer-group"
 
-BATCH_SIZE = 500  # брой записи преди принудителен flush
-BATCH_TIMEOUT_SEC = 30  # максимално чакане преди flush, дори при непълен batch
+BATCH_SIZE = 500  # number of records before a forced flush
+BATCH_TIMEOUT_SEC = 30  # max wait (from the first record of a batch) before flush
 
 BUCKET_NAME = "trades-bronze-avro"
 
@@ -71,6 +71,35 @@ def write_batch_to_minio(s3_client, records):
     logger.info("Bronze batch uploaded: %s (%s records)", key, len(records))
 
 
+def commit_offsets(consumer, last_offsets):
+    """Commits the next-to-read offset per partition and clears the tracker."""
+    if not last_offsets:
+        return
+    consumer.commit(offsets=list(last_offsets.values()), asynchronous=False)
+    last_offsets.clear()
+
+
+def flush_batch(consumer, s3_client, buffer_records, last_offsets, batch_start_time):
+    """Writes the buffered batch to MinIO, then commits offsets and clears state.
+
+    Offsets are committed only after a successful write. If the write or the
+    commit raises, buffer and offsets stay untouched (nothing is lost).
+    Single place for all flush paths: size, timeout and shutdown.
+    """
+    if not buffer_records:
+        return
+
+    if batch_start_time is not None:
+        batch_wait_seconds.observe(time.monotonic() - batch_start_time)
+
+    write_start = time.monotonic()
+    write_batch_to_minio(s3_client, buffer_records)
+    batch_duration_seconds.observe(time.monotonic() - write_start)
+
+    commit_offsets(consumer, last_offsets)
+    buffer_records.clear()
+
+
 def main(stop_event=None):
     stop_event = stop_event or threading.Event()
     setup_logging("bronze-minio-consumer")
@@ -78,24 +107,30 @@ def main(stop_event=None):
     consumer.subscribe([TOPIC])
     avro_deserializer = get_avro_deserializer()
     s3_client = get_s3_client()
+
     buffer_records = []
-    last_flush_time = time.monotonic()
+    # partition -> TopicPartition(offset + 1) of the last message handled
+    last_offsets = {}
+    # Start of the current batch; None while the buffer is empty. The timeout
+    # is measured from here, so a long silence never causes a 1-record flush.
     batch_start_time = None
 
     logger.info(f"Bronze minio consumer starting, listening topic {TOPIC} ...")
-    last_offsets = {}
+
+    def batch_timed_out():
+        return (
+            batch_start_time is not None
+            and time.monotonic() - batch_start_time >= BATCH_TIMEOUT_SEC
+        )
+
     try:
         while not stop_event.is_set():
             msg = consumer.poll(timeout=1.0)
 
-            timed_out = time.monotonic() - last_flush_time >= BATCH_TIMEOUT_SEC
-
             if msg is None:
-                if buffer_records and timed_out:
-                    write_batch_to_minio(s3_client, buffer_records)
-                    consumer.commit(asynchronous=False, last_offsets=last_offsets)
-                    buffer_records.clear()
-                    last_flush_time = time.monotonic()
+                if buffer_records and batch_timed_out():
+                    flush_batch(consumer, s3_client, buffer_records, last_offsets, batch_start_time)
+                    batch_start_time = None
                 continue
 
             if msg.error():
@@ -107,51 +142,54 @@ def main(stop_event=None):
                     msg.value(),
                     SerializationContext(TOPIC, MessageField.VALUE),
                 )
-                last_offsets[msg.partition()] = msg.offset() + 1
-
             except Exception as e:
-                logger.error(f"Deserialization ERROR (skip record and send it to dlq): {e}")
-                send_to_dlq(
-                    msg,
-                    e,
-                    "avro_deserialization",
-                    CONSUMER_GROUP
+                logger.error(f"Deserialization ERROR (skip record, send to DLQ): {e}")
+                # If this raises, last_offsets is not updated, so the final
+                # commit never goes past a message that failed to reach the DLQ.
+                send_to_dlq(msg, e, "avro_deserialization", CONSUMER_GROUP)
+                last_offsets[msg.partition()] = TopicPartition(
+                    msg.topic(), msg.partition(), msg.offset() + 1
                 )
-                last_offsets[msg.partition()] = msg.offset() + 1
-                consumer.commit(asynchronous=False, last_offsets=last_offsets)
+                # Buffered records are not yet in MinIO: their flush will commit
+                # this offset too (it is higher). With an empty buffer, commit now.
+                if not buffer_records:
+                    commit_offsets(consumer, last_offsets)
                 continue
+
+            # Tracked for every successfully deserialized message, also when
+            # record is None, so the offset is never stuck behind it.
+            last_offsets[msg.partition()] = TopicPartition(
+                msg.topic(), msg.partition(), msg.offset() + 1
+            )
 
             if record is not None:
                 if not buffer_records:  # first record of a new batch
                     batch_start_time = time.monotonic()
                 buffer_records.append(record)
+            elif not buffer_records:
+                # Nothing buffered, nothing to write: commit the skipped message.
+                commit_offsets(consumer, last_offsets)
 
-            if len(buffer_records) >= BATCH_SIZE or timed_out:
-                if buffer_records:
-                    batch_wait_seconds.observe(
-                        time.monotonic() - batch_start_time
-                    )
-
-                    start = time.monotonic()
-                    write_batch_to_minio(s3_client, buffer_records)
-                    batch_duration_seconds.observe(
-                        time.monotonic() - start
-                    )
-                    consumer.commit(asynchronous=False, last_offsets=last_offsets)
-                    buffer_records.clear()
-                    last_flush_time = time.monotonic()
+            if buffer_records and (len(buffer_records) >= BATCH_SIZE or batch_timed_out()):
+                flush_batch(consumer, s3_client, buffer_records, last_offsets, batch_start_time)
+                batch_start_time = None
 
     except KeyboardInterrupt:
-        logger.error("\nBronze consumer stopped from customer.")
+        logger.warning("Bronze consumer stopped by user.")
     finally:
-        if buffer_records:
-            write_batch_to_minio(s3_client, buffer_records)
-            consumer.commit(asynchronous=False, last_offsets=last_offsets)
-        consumer.close()
+        try:
+            if buffer_records:
+                flush_batch(consumer, s3_client, buffer_records, last_offsets, batch_start_time)
+        except Exception:
+            # Logged here so it is not lost if another error is already propagating.
+            # The records stay uncommitted and are re-consumed on the next start.
+            logger.exception("Final flush failed, %s records will be re-consumed", len(buffer_records))
+            raise
+        finally:
+            consumer.close()
 
 
 if __name__ == "__main__":
     start_http_server(8004, addr="0.0.0.0")
-    logger.info("start_http_server(port: 8004, addr='0.0.0.0'")
+    logger.info("start_http_server(port: 8004, addr='0.0.0.0')")
     main()
-
