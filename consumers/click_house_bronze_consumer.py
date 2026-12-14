@@ -18,8 +18,9 @@ import time
 import uuid
 from datetime import datetime, timezone
 
-from confluent_kafka import KafkaException
+from confluent_kafka import KafkaException, TopicPartition
 from confluent_kafka.serialization import SerializationContext, MessageField
+from prometheus_client import start_http_server
 
 from clients.kafka_clients import get_avro_deserializer, get_consumer
 from clients.clickhouse_clients import get_clickhouse_client
@@ -28,6 +29,10 @@ from consumers.dlq import send_to_dlq
 from monitoring.logging_config import setup_logging
 from monitoring.metrics_measurement import measure_batch
 from monitoring.metrics_to_clickhouse import write_pipeline_metrics
+from monitoring.prometheus_metrics import (
+    batch_clickhouse_insert_duration, clickhouse_records_counter,
+    deserialization_errors_total, duplicates_dropped_total, last_flush_timestamp,
+)
 
 logger = logging.getLogger("clickhouse_bronze_consumer")
 
@@ -54,15 +59,20 @@ def record_to_row(record):
 
 def write_batch_to_clickhouse(clickhouse_client, records):
     """Inserts a batch of records into ClickHouse."""
+    batch_insert_start = time.monotonic()
     batch = [r for r, _ in records]
     new_records = drop_existing(
         clickhouse_client, CLICKHOUSE_TABLE, batch,
         symbol_col="s", id_col="a", time_filter=TIME_FILTER,
     )
-    if len(new_records) < len(batch):
-        logger.warning("Dropped %s duplicate trades before insert", len(batch) - len(new_records))
+    dropped = len(batch) - len(new_records)
+    if dropped:
+        duplicates_dropped_total.inc(dropped)
+        logger.warning("Dropped %s duplicate trades before insert", dropped)
     rows = [record_to_row(r) for r in new_records]
     clickhouse_client.insert(CLICKHOUSE_TABLE, rows, column_names=COLUMN_NAMES)
+    clickhouse_records_counter.inc(len(rows))
+    batch_clickhouse_insert_duration.observe(time.monotonic() - batch_insert_start)
     logger.info(f"Inserted batch into ClickHouse: {len(rows)} rows")
 
 
@@ -74,6 +84,7 @@ def main():
     avro_deserializer = get_avro_deserializer()
 
     buffer_records = []
+    last_offsets = {}
     last_flush_time = time.monotonic()
 
     logger.info(f"ClickHouse consumer started, listening on topic '{TOPIC}'...")
@@ -94,17 +105,22 @@ def main():
                         buffer_records,
                         extract_event_time_ms=lambda r: r["E"]  # bronze event time от Binance
                     )
-                    write_pipeline_metrics(
-                        clickhouse_client,
-                        layer="bronze",
-                        batch_id=batch_id,
-                        batch_timestamp=datetime.now(timezone.utc),
-                        metrics=metrics,
-                    )
+                    try:
+                        write_pipeline_metrics(
+                            clickhouse_client,
+                            layer="bronze",
+                            batch_id=batch_id,
+                            batch_timestamp=datetime.now(timezone.utc),
+                            metrics=metrics,
+                        )
+                    except Exception as e:
+                        logger.warning("Write pipeline metrics failed: %s", e, exc_info=True)
 
                     # write_batch_to_clickhouse(buffer_records)
-                    consumer.commit(asynchronous=False)
+                    consumer.commit(offsets=list(last_offsets.values()), asynchronous=False)
+                    last_flush_timestamp.set(time.time())
                     buffer_records.clear()
+                    last_offsets.clear()
                     last_flush_time = time.monotonic()
                 continue
 
@@ -118,6 +134,7 @@ def main():
                 )
             except Exception as e:
                 logger.error(f"Deserialization ERROR (skip record): {e}")
+                deserialization_errors_total.inc()
                 send_to_dlq(
                     msg,
                     e,
@@ -129,6 +146,9 @@ def main():
             if record is not None:
                 receipt_time_ms = int(time.time() * 1000)
                 buffer_records.append((record, receipt_time_ms))
+                last_offsets[msg.partition()] = TopicPartition(
+                    msg.topic(), msg.partition(), msg.offset() + 1
+                )
 
             if len(buffer_records) >= BATCH_SIZE or timed_out:
                 if buffer_records:
@@ -140,6 +160,38 @@ def main():
                         buffer_records,
                         extract_event_time_ms=lambda r: r["E"]  # bronze event time от Binance
                     )
+                    try:
+                        write_pipeline_metrics(
+                            clickhouse_client,
+                            layer="bronze",
+                            batch_id=batch_id,
+                            batch_timestamp=datetime.now(timezone.utc),
+                            metrics=metrics,
+                        )
+                    except Exception as e:
+                        logger.warning("Write pipeline metrics failed: %s", e, exc_info=True)
+
+                    # write_batch_to_clickhouse(buffer_records)
+                    consumer.commit(offsets=list(last_offsets.values()), asynchronous=False)
+                    last_flush_timestamp.set(time.time())
+                    buffer_records.clear()
+                    last_offsets.clear()
+                    last_flush_time = time.monotonic()
+
+    except KeyboardInterrupt:
+        logging.warning("\nClickHouse consumer stopped by user.")
+    finally:
+        try:
+            if buffer_records:
+                batch_id = str(uuid.uuid4())
+                result, metrics = measure_batch(
+                    clickhouse_client,
+                    batch_id,
+                    write_batch_to_clickhouse,
+                    buffer_records,
+                    extract_event_time_ms=lambda r: r["E"]  # bronze event time от Binance
+                )
+                try:
                     write_pipeline_metrics(
                         clickhouse_client,
                         layer="bronze",
@@ -147,37 +199,17 @@ def main():
                         batch_timestamp=datetime.now(timezone.utc),
                         metrics=metrics,
                     )
+                except Exception as e:
+                    logger.warning("Write pipeline metrics failed: %s", e, exc_info=True)
 
-                    # write_batch_to_clickhouse(buffer_records)
-                    consumer.commit(asynchronous=False)
-                    buffer_records.clear()
-                    last_flush_time = time.monotonic()
-
-    except KeyboardInterrupt:
-        logging.warning("\nClickHouse consumer stopped by user.")
-    finally:
-        if buffer_records:
-            batch_id = str(uuid.uuid4())
-            result, metrics = measure_batch(
-                clickhouse_client,
-                batch_id,
-                write_batch_to_clickhouse,
-                buffer_records,
-                extract_event_time_ms=lambda r: r["E"]  # bronze event time от Binance
-            )
-            write_pipeline_metrics(
-                clickhouse_client,
-                layer="bronze",
-                batch_id=batch_id,
-                batch_timestamp=datetime.now(timezone.utc),
-                metrics=metrics,
-            )
-
-            # write_batch_to_clickhouse(buffer_records)
-            consumer.commit(asynchronous=False)
-        consumer.close()
+                # write_batch_to_clickhouse(buffer_records)
+                # Commit only up to the last buffered message, not the consumer
+                # position, which may already be past a message that failed DLQ.
+                consumer.commit(offsets=list(last_offsets.values()), asynchronous=False)
+        finally:
+            consumer.close()
 
 
 if __name__ == "__main__":
-    # start_http_server(8005, addr="0.0.0.0") TODO: add server with proper port!!!!
+    start_http_server(8006, addr="0.0.0.0")
     main()

@@ -108,3 +108,11 @@ silver_buffer_size = Gauge(
     "silver_buffer_size",
     "Current number of records waiting in buffer before flush"
 )
+duplicates_dropped_total = Counter(
+    "clickhouse_duplicates_dropped_total",
+    "Trades dropped by drop_existing before insert",
+)
+last_flush_timestamp = Gauge(
+    "clickhouse_last_flush_timestamp_seconds",
+    "Unix time of the last successful batch flush",
+)
