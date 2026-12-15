@@ -20,15 +20,18 @@ pending_trades = {}
 
 def delivery_report(err, msg):
     agg_trade_id = int(msg.key().decode())
-    start_time = pending_trades.pop(agg_trade_id)
+    start_time = pending_trades.pop(agg_trade_id, None)
     if err is not None:
         kafka_delivery_errors_total.inc()
         logger.error("Delivery failed for record %s:", err)
     else:
         kafka_delivered_total.inc()
         logger.debug(f"Успешен запис! topic={msg.topic()}, partition={msg.partition()}, offset={msg.offset()}")
-    latency = time.monotonic() - start_time
-    kafka_produce_latency_seconds.observe(latency)
+    if start_time is not None:
+        latency = time.monotonic() - start_time
+        kafka_produce_latency_seconds.observe(latency)
+    else:
+        logger.warning("Missing timestamp for trade %s", agg_trade_id)
 
 
 def on_trade_message(data, avro_serializer, producer):
