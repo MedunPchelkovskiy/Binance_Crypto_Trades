@@ -39,6 +39,12 @@ produce_call_duration_seconds = Histogram(
          "produce_call_duration_seconds",
   "Time spent executing Kafka producer.produce()")
 
+produce_errors_total = Counter(
+    "produce_errors_total",
+    "Total number of Kafka producer errors"
+)
+
+
 binance_messages_received_total = Counter(
     "trades_received_total",
     "Total number of trades received"
