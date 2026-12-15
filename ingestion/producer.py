@@ -11,7 +11,8 @@ from clients.kafka_clients import get_producer, get_avro_serializer
 from monitoring.logging_config import setup_logging
 from ingestion.validation import Trade
 from monitoring.prometheus_metrics import validation_errors_total, serialization_errors_total, \
-    kafka_delivery_errors_total, kafka_delivered_total, kafka_produce_latency_seconds
+    kafka_delivery_errors_total, kafka_delivered_total, kafka_produce_latency_seconds, \
+    validation_duration_seconds, serialization_duration_seconds, produce_call_duration_seconds
 
 logger =logging.getLogger("producer")
 
@@ -37,28 +38,46 @@ def delivery_report(err, msg):
 def on_trade_message(data, avro_serializer, producer):
     logger.debug(f"On trade message data {data}")
 
-    # НИВО 1: МИТНИЧАРЯТ (Pydantic Валидация)
+    validation_start = time.perf_counter()
+
     try:
         trade = Trade.model_validate(data.to_dict())
     except Exception as e:
         validation_errors_total.inc()
         logger.error(f"Validation ERROR: {e}")
         return
+    finally:
+        validation_duration_seconds.observe(
+            time.perf_counter() - validation_start
+        )
 
-    # НИВО 2: АВТОМАТИЧНА СЕРИАЛИЗАЦИЯ И ТРАНСПОРТ
     try:
-        # Дефинираме контекста: за кой топик и че сериализираме СТОЙНОСТТА (Value) на съобщението
         context = SerializationContext('trade_streams_avro_dev', MessageField.VALUE)
         agg_trade_id = trade.a
 
-        serialized_value = avro_serializer(trade.model_dump(), context)
+        serialization_start = time.perf_counter()
 
-        producer.produce(
-            topic='trade_streams_avro_dev',
-            key=str(agg_trade_id),
-            value=serialized_value,
-            callback=delivery_report,
-        )
+        try:
+            serialized_value = avro_serializer(trade.model_dump(), context)
+        finally:
+            serialization_duration_seconds.observe(
+                time.perf_counter() - serialization_start
+            )
+
+        produce_start = time.perf_counter()
+
+        try:
+            producer.produce(
+                topic='trade_streams_avro_dev',
+                key=str(agg_trade_id),
+                value=serialized_value,
+                callback=delivery_report,
+            )
+        finally:
+            produce_call_duration_seconds.observe(
+                time.perf_counter() - produce_start
+            )
+
         pending_trades[agg_trade_id] = time.monotonic()
         producer.poll(0)
 
