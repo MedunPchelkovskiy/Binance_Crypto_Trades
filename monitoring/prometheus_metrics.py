@@ -27,6 +27,18 @@ kafka_produce_latency_seconds = Histogram(
     "kafka delivery health"
 )
 
+validation_duration_seconds = Histogram(
+       "validation_duration_seconds",
+"Time spent validating trade messages with Pydantic")
+
+serialization_duration_seconds = Histogram(
+        "serialization_duration_seconds",
+ "Time spent serializing trade messages with Avro")
+
+produce_call_duration_seconds = Histogram(
+         "produce_call_duration_seconds",
+  "Time spent executing Kafka producer.produce()")
+
 binance_messages_received_total = Counter(
     "trades_received_total",
     "Total number of trades received"
@@ -54,7 +66,7 @@ binance_message_rate = Gauge(
 
 # consumers metrics:
 
-    # bronze minio consumer
+# bronze minio consumer
 
 batch_to_minio_counter = Counter(
     "batch_to_minio_counter",
@@ -81,7 +93,7 @@ batch_duration_seconds = Histogram(
     "Time spent writing a batch to MinIO"
 )
 
-    # clickhouse silver consumer
+# clickhouse silver consumer
 
 batch_clickhouse_insert_duration = Histogram(
     "batch_clickhouse_insert_duration",
@@ -92,7 +104,6 @@ dlq_messages_total = Counter(
     "dlq_messages_total",
     "Total number of DLQ messages"
 )
-
 
 clickhouse_records_counter = Counter(
     "records_to_clickhouse_total",
