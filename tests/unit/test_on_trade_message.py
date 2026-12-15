@@ -29,78 +29,137 @@ def valid_trade_dict():
     }
 
 
+def send(producer=None, serializer=None, data=None):
+    producer = producer or MagicMock()
+    serializer = serializer or MagicMock(return_value=b"fake-bytes")
+    producer_module.on_trade_message(
+        FakeTradeData(data if data is not None else valid_trade_dict()),
+        avro_serializer=serializer,
+        producer=producer,
+    )
+    return producer, serializer
+
+
 # --- Normal case: valid trade goes through validation + produce ---
-def test_on_trade_message_valid_trade_calls_produce():
-    mock_producer = MagicMock()
-    mock_serializer = MagicMock(return_value=b"fake-bytes")
+def test_valid_trade_calls_produce_with_topic_key_value_and_callback():
+    producer, _ = send()
 
-    producer_module.on_trade_message(
-        FakeTradeData(valid_trade_dict()),
-        avro_serializer=mock_serializer,
-        producer=mock_producer,
-    )
-
-    mock_producer.produce.assert_called_once()
-    call_kwargs = mock_producer.produce.call_args.kwargs
-    assert call_kwargs["topic"] == "trade_streams_avro_dev"
-    assert call_kwargs["key"] == "857488061"
+    producer.produce.assert_called_once()
+    kwargs = producer.produce.call_args.kwargs
+    assert kwargs["topic"] == "trade_streams_avro_dev"
+    assert kwargs["key"] == "857488061"
+    assert kwargs["value"] == b"fake-bytes"
+    assert callable(kwargs["callback"])
+    producer.poll.assert_called_with(0)
 
 
-# --- Edge case: invalid trade data increments validation_errors_total, no produce call ---
-def test_on_trade_message_invalid_trade_skips_produce():
-    mock_producer = MagicMock()
-    mock_serializer = MagicMock()
+# --- Invalid trade: validation error counted, nothing serialized or produced ---
+def test_invalid_trade_skips_serialization_and_produce():
     with patch.object(producer_module, "validation_errors_total") as mock_counter:
+        producer, serializer = send(data={"s": "BNBUSDT"})  # missing required fields
 
-        producer_module.on_trade_message(
-            FakeTradeData({"s": "BNBUSDT"}),  # missing required fields
-            avro_serializer=mock_serializer,
-            producer=mock_producer,
-        )
-
-        mock_producer.produce.assert_not_called()
-        mock_serializer.assert_not_called()
+        producer.produce.assert_not_called()
+        serializer.assert_not_called()
         mock_counter.inc.assert_called_once()
 
 
-# --- Edge case: serialization failure increments serialization_errors_total, no produce call ---
-def test_on_trade_message_serialization_error_skips_produce():
-    mock_producer = MagicMock()
-    mock_serializer = MagicMock(side_effect=Exception("boom"))
-    with patch.object(producer_module, "serialization_errors_total") as mock_counter:
+# --- Serialization failure: counted as serialization error only ---
+def test_serialization_error_is_counted_separately_and_skips_produce():
+    with patch.object(producer_module, "serialization_errors_total") as mock_ser, \
+         patch.object(producer_module, "produce_errors_total") as mock_prod:
+        producer, _ = send(serializer=MagicMock(side_effect=Exception("boom")))
 
-        producer_module.on_trade_message(
-            FakeTradeData(valid_trade_dict()),
-            avro_serializer=mock_serializer,
-            producer=mock_producer,
-        )
-
-        mock_producer.produce.assert_not_called()
-        mock_counter.inc.assert_called_once()
+        producer.produce.assert_not_called()
+        mock_ser.inc.assert_called_once()
+        mock_prod.inc.assert_not_called()
 
 
-# --- Edge case: pending_trades gets the correct key registered on success ---
-def test_on_trade_message_registers_pending_trade():
-    producer_module.pending_trades.clear()
+# --- Produce failure: counted as produce error, not as serialization error ---
+def test_produce_error_is_counted_as_produce_error_not_serialization():
+    producer = MagicMock()
+    producer.produce.side_effect = Exception("broker down")
+    with patch.object(producer_module, "serialization_errors_total") as mock_ser, \
+         patch.object(producer_module, "produce_errors_total") as mock_prod:
+        send(producer=producer)
 
-    producer_module.on_trade_message(
-        FakeTradeData(valid_trade_dict()),
-        avro_serializer=MagicMock(return_value=b"fake-bytes"),
-        producer=MagicMock(),
-    )
-
-    assert 857488061 in producer_module.pending_trades
+        mock_prod.inc.assert_called_once()
+        mock_ser.inc.assert_not_called()
 
 
-# --- Regression: pending_trades must NOT leak an entry when serialization fails ---
-def test_on_trade_message_no_pending_leak_on_serialization_error():
-    producer_module.pending_trades.clear()
-    with patch.object(producer_module, "serialization_errors_total"):
+# --- Full local queue: one retry after poll, trade is not lost ---
+def test_buffer_error_is_retried_once_after_poll():
+    producer = MagicMock()
+    producer.produce.side_effect = [BufferError(), None]
+    with patch.object(producer_module, "produce_errors_total") as mock_prod:
+        send(producer=producer)
 
-        producer_module.on_trade_message(
-            FakeTradeData(valid_trade_dict()),
-            avro_serializer=MagicMock(side_effect=Exception("boom")),
-            producer=MagicMock(),
-        )
+        assert producer.produce.call_count == 2
+        producer.poll.assert_any_call(producer_module.BUFFER_FULL_POLL_SEC)
+        mock_prod.inc.assert_not_called()
 
-    assert 857488061 not in producer_module.pending_trades
+
+# --- Queue still full after the retry: counted as produce error, no crash ---
+def test_buffer_error_twice_is_counted_as_produce_error():
+    producer = MagicMock()
+    producer.produce.side_effect = [BufferError(), BufferError()]
+    with patch.object(producer_module, "produce_errors_total") as mock_prod:
+        send(producer=producer)
+
+        assert producer.produce.call_count == 2
+        mock_prod.inc.assert_called_once()
+
+
+# --- The callback carries its own start time and records latency ---
+def test_callback_passed_to_produce_records_latency():
+    producer, _ = send()
+    callback = producer.produce.call_args.kwargs["callback"]
+
+    with patch.object(producer_module, "kafka_delivered_total") as mock_delivered, \
+         patch.object(producer_module, "kafka_produce_latency_seconds") as mock_latency:
+        callback(None, MagicMock())
+
+        mock_delivered.inc.assert_called_once()
+        mock_latency.observe.assert_called_once()
+
+
+# --- Each message gets its own callback (no shared state between trades) ---
+def test_each_message_gets_its_own_callback():
+    producer = MagicMock()
+    send(producer=producer)
+    send(producer=producer)
+
+    callbacks = [c.kwargs["callback"] for c in producer.produce.call_args_list]
+    assert callbacks[0] is not callbacks[1]
+
+
+# --- Duration metrics are observed once per stage on the happy path ---
+def test_duration_metrics_are_observed_once_each():
+    with patch.object(producer_module, "validation_duration_seconds") as mock_val, \
+         patch.object(producer_module, "serialization_duration_seconds") as mock_ser, \
+         patch.object(producer_module, "produce_call_duration_seconds") as mock_prod:
+        send()
+
+        mock_val.observe.assert_called_once()
+        mock_ser.observe.assert_called_once()
+        mock_prod.observe.assert_called_once()
+
+
+# --- Duration is observed even when the stage fails ---
+def test_validation_duration_is_observed_on_failure():
+    with patch.object(producer_module, "validation_duration_seconds") as mock_val:
+        send(data={"s": "BNBUSDT"})
+
+        mock_val.observe.assert_called_once()
+
+
+# --- Same id for different symbols no longer interferes (no shared dict) ---
+def test_same_agg_trade_id_for_two_symbols_both_produced():
+    producer = MagicMock()
+    btc = valid_trade_dict()
+    eth = valid_trade_dict()
+    btc["s"], eth["s"] = "BTCUSDT", "ETHUSDT"
+
+    send(producer=producer, data=btc)
+    send(producer=producer, data=eth)
+
+    assert producer.produce.call_count == 2
