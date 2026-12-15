@@ -116,3 +116,5 @@ if __name__ == "__main__":
         asyncio.run(main())
     except KeyboardInterrupt:
         logger.info("Script is stopped by customer.")
+
+        # just for CI image rebuild trigger
