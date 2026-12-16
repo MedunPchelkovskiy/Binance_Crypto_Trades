@@ -1,4 +1,5 @@
 import json
+import logging
 from datetime import datetime
 from unittest.mock import MagicMock
 
@@ -35,6 +36,12 @@ def counter(monkeypatch):
 def published_payload(producer):
     return json.loads(producer.produce.call_args.kwargs["value"])
 
+
+def delivery_callback(producer):
+    return producer.produce.call_args.kwargs["callback"]
+
+
+# ---------- payload and routing ----------
 
 def test_publishes_to_dlq_topic_with_original_key(producer, counter):
     dlq.send_to_dlq(make_msg(), "boom", "SchemaError", "silver-group")
@@ -75,12 +82,109 @@ def test_failed_at_is_timezone_aware_iso_timestamp(producer, counter):
     assert ts.tzinfo is not None
 
 
-def test_produce_then_flush_then_metric(producer, counter):
+# ---------- non-blocking behavior and metric ----------
+
+def test_produce_then_poll_and_never_flush(producer, counter):
+    assert dlq.send_to_dlq(make_msg(), "err", "T", "g") is True
+
+    assert [c[0] for c in producer.mock_calls] == ["produce", "poll"]
+    producer.poll.assert_called_once_with(0)
+    producer.flush.assert_not_called()
+
+
+def test_metric_is_not_counted_before_delivery_is_confirmed(producer, counter):
     dlq.send_to_dlq(make_msg(), "err", "T", "g")
 
-    assert [c[0] for c in producer.mock_calls] == ["produce", "flush"]
+    counter.inc.assert_not_called()
+
+
+def test_metric_is_counted_when_delivery_succeeds(producer, counter):
+    dlq.send_to_dlq(make_msg(), "err", "T", "g")
+
+    delivery_callback(producer)(None, MagicMock())
+
     counter.inc.assert_called_once()
 
+
+def test_failed_delivery_is_logged_with_hex_and_not_counted(producer, counter, caplog):
+    dlq.send_to_dlq(make_msg(value=b"\x01\xab", offset=77), "err", "T", "silver-group")
+
+    with caplog.at_level(logging.ERROR, logger="DLQ publisher"):
+        delivery_callback(producer)("broker down", None)
+
+    counter.inc.assert_not_called()
+    assert "broker down" in caplog.text
+    assert "01ab" in caplog.text
+    assert "77" in caplog.text
+
+
+# ---------- errors never reach the consumer ----------
+
+def test_produce_failure_returns_false_and_logs_hex(producer, counter, caplog):
+    producer.produce.side_effect = RuntimeError("kafka down")
+
+    with caplog.at_level(logging.ERROR, logger="DLQ publisher"):
+        result = dlq.send_to_dlq(make_msg(value=b"\x01\xab"), "err", "T", "g")
+
+    assert result is False
+    assert "01ab" in caplog.text
+    counter.inc.assert_not_called()
+
+
+def test_producer_creation_failure_does_not_raise(monkeypatch, counter):
+    def boom():
+        raise RuntimeError("no broker")
+
+    monkeypatch.setattr(dlq, "_get_dlq_producer", boom)
+
+    assert dlq.send_to_dlq(make_msg(), "err", "T", "g") is False
+
+
+def test_buffer_error_drains_queue_with_timeout_and_retries_once(producer, counter):
+    producer.produce.side_effect = [BufferError(), None]
+
+    assert dlq.send_to_dlq(make_msg(), "err", "T", "g") is True
+
+    assert producer.produce.call_count == 2
+    producer.flush.assert_called_once_with(dlq.DLQ_FLUSH_TIMEOUT_SEC)
+
+
+def test_buffer_error_twice_returns_false_without_raising(producer, counter):
+    producer.produce.side_effect = [BufferError(), BufferError()]
+
+    assert dlq.send_to_dlq(make_msg(), "err", "T", "g") is False
+    assert producer.produce.call_count == 2
+
+
+# ---------- flush_dlq (shutdown) ----------
+
+def test_flush_dlq_without_producer_does_nothing(monkeypatch):
+    monkeypatch.setattr(dlq, "_dlq_producer", None)
+    factory = MagicMock()
+    monkeypatch.setattr(dlq, "get_producer", factory)
+
+    assert dlq.flush_dlq() == 0
+    factory.assert_not_called()  # shutdown must not open a connection
+
+
+def test_flush_dlq_flushes_with_timeout_and_returns_remaining(monkeypatch):
+    fake = MagicMock()
+    fake.flush.return_value = 3
+    monkeypatch.setattr(dlq, "_dlq_producer", fake)
+
+    assert dlq.flush_dlq() == 3
+    fake.flush.assert_called_once_with(dlq.DLQ_FLUSH_TIMEOUT_SEC)
+
+
+def test_flush_dlq_never_raises(monkeypatch):
+    fake = MagicMock()
+    fake.flush.side_effect = RuntimeError("boom")
+    monkeypatch.setattr(dlq, "_dlq_producer", fake)
+
+    assert dlq.flush_dlq() == -1
+
+
+# ---------- lazy producer ----------
 
 def test_producer_is_created_lazily_and_only_once(monkeypatch):
     fake = MagicMock()
