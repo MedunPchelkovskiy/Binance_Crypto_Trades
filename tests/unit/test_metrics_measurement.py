@@ -1,8 +1,6 @@
 # tests/unit/test_metrics_measurement.py
 from unittest.mock import MagicMock
 
-import pytest
-
 from monitoring.metrics_measurement import measure_batch
 
 
@@ -64,7 +62,20 @@ def test_measure_batch_zero_latency():
     assert metrics["max_latency_ms"] == 0
 
 
-# --- Edge case: empty batch divides by zero (documents current behavior) ---
-def test_measure_batch_empty_batch_raises():
-    with pytest.raises(ZeroDivisionError):
-        measure_batch(MagicMock(), "batch-5", dummy_process, [], extract_event_time)
+# --- Edge case: empty batch is skipped, no division by zero ---
+def test_measure_batch_empty_batch_returns_none():
+    process = MagicMock()
+
+    result, metrics = measure_batch(MagicMock(), "batch-5", process, [], extract_event_time)
+
+    assert result is None
+    assert metrics is None
+    process.assert_not_called()
+
+
+# --- The result of process_func is passed through for a non-empty batch ---
+def test_measure_batch_returns_process_result():
+    batch = make_batch([1000], [1050])
+    result, _ = measure_batch(MagicMock(), "batch-6", dummy_process, batch, extract_event_time)
+
+    assert result == batch

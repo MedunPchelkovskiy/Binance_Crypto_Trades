@@ -24,7 +24,13 @@ def write_pipeline_metrics(
     batch_timestamp,
     metrics,
 ):
-    """Writes one batch's metrics to ClickHouse."""
+    """Writes one batch's metrics to ClickHouse.
+
+    metrics is None when measure_batch got an empty batch: there is
+    nothing to record, so no row is written.
+    """
+    if metrics is None:
+        return
 
     row = [
         layer,

@@ -2,6 +2,15 @@ import time
 
 
 def measure_batch(client, batch_id, process_func, batch, extract_event_time_ms):
+    """Runs process_func on the batch and measures duration and latency.
+
+    An empty batch has no latencies to average, so it is skipped:
+    process_func is not called and (None, None) is returned. Callers pass
+    the None metrics on to write_pipeline_metrics, which ignores them.
+    """
+    if not batch:
+        return None, None
+
     start = time.perf_counter()
     result = process_func(client, batch)
     batch_duration_ms = int((time.perf_counter() - start) * 1000)
