@@ -27,24 +27,6 @@ kafka_produce_latency_seconds = Histogram(
     "kafka delivery health"
 )
 
-validation_duration_seconds = Histogram(
-       "validation_duration_seconds",
-"Time spent validating trade messages with Pydantic")
-
-serialization_duration_seconds = Histogram(
-        "serialization_duration_seconds",
- "Time spent serializing trade messages with Avro")
-
-produce_call_duration_seconds = Histogram(
-         "produce_call_duration_seconds",
-  "Time spent executing Kafka producer.produce()")
-
-produce_errors_total = Counter(
-    "produce_errors_total",
-    "Total number of Kafka producer errors"
-)
-
-
 binance_messages_received_total = Counter(
     "trades_received_total",
     "Total number of trades received"
@@ -52,7 +34,12 @@ binance_messages_received_total = Counter(
 
 binance_reconnects_total = Counter(
     "binance_reconnects_total",
-    "Total number of Binance WebSocket reconnects"
+    "Total number of real Binance WebSocket reconnects (the first connection is not counted)"
+)
+
+binance_connection_attempts_total = Counter(
+    "binance_connection_attempts_total",
+    "Total number of Binance WebSocket connection attempts, including the first and failed ones"
 )
 
 binance_connection_errors = Counter(
@@ -60,19 +47,29 @@ binance_connection_errors = Counter(
     "Total number of Binance WebSocket connection errors"
 )
 
+binance_callback_errors_total = Counter(
+    "binance_callback_errors_total",
+    "Unexpected exceptions raised by the message callback (not validation/serialization errors)"
+)
+
 binance_stream_healthy = Gauge(
     "binance_stream_healthy",
-    "Whether the Binance stream is currently healthy"
+    "1 while messages flow on the current connection, 0 on silence, error or disconnect"
 )
 
 binance_message_rate = Gauge(
     "binance_message_rate",
-    "Current Binance messages per second"
+    "Binance messages per second over the last 10 s window, 0 while disconnected"
+)
+
+binance_last_message_timestamp_seconds = Gauge(
+    "binance_last_message_timestamp_seconds",
+    "Unix time of the last message received from Binance"
 )
 
 # consumers metrics:
 
-# bronze minio consumer
+    # bronze minio consumer
 
 batch_to_minio_counter = Counter(
     "batch_to_minio_counter",
@@ -99,7 +96,7 @@ batch_duration_seconds = Histogram(
     "Time spent writing a batch to MinIO"
 )
 
-# clickhouse silver consumer
+    # clickhouse silver consumer
 
 batch_clickhouse_insert_duration = Histogram(
     "batch_clickhouse_insert_duration",
@@ -110,6 +107,7 @@ dlq_messages_total = Counter(
     "dlq_messages_total",
     "Total number of DLQ messages"
 )
+
 
 clickhouse_records_counter = Counter(
     "records_to_clickhouse_total",
