@@ -7,14 +7,31 @@ validation_errors_total = Counter(
     "Total number of trade validation errors"
 )
 
+validation_duration_seconds = Histogram(
+    "validation_duration_seconds",
+    "Time spent validating trade messages"
+)
+
 serialization_errors_total = Counter(
     "serialization_errors_total",
     "Total number of trade serialization errors"
 )
 
+serialization_duration_seconds = Histogram(
+    "serialization_duration_seconds",
+    "Time spent serializing trade messages"
+)
+
 kafka_delivery_errors_total = Counter(
     "kafka_delivery_errors_total",
     "Total number of trade delivery errors"
+)
+
+# Producer performance metrics
+
+produce_call_duration_seconds = Histogram(
+    "produce_call_duration_seconds",
+    "Time spent producing messages to Kafka"
 )
 
 kafka_delivered_total = Counter(
@@ -52,6 +69,11 @@ binance_callback_errors_total = Counter(
     "Unexpected exceptions raised by the message callback (not validation/serialization errors)"
 )
 
+produce_errors_total = Counter(
+    "produce_errors_total",
+    "Total number of Kafka producer errors"
+)
+
 binance_stream_healthy = Gauge(
     "binance_stream_healthy",
     "1 while messages flow on the current connection, 0 on silence, error or disconnect"
@@ -69,7 +91,7 @@ binance_last_message_timestamp_seconds = Gauge(
 
 # consumers metrics:
 
-    # bronze minio consumer
+# bronze minio consumer
 
 batch_to_minio_counter = Counter(
     "batch_to_minio_counter",
@@ -96,7 +118,7 @@ batch_duration_seconds = Histogram(
     "Time spent writing a batch to MinIO"
 )
 
-    # clickhouse silver consumer
+# clickhouse silver consumer
 
 batch_clickhouse_insert_duration = Histogram(
     "batch_clickhouse_insert_duration",
@@ -107,7 +129,6 @@ dlq_messages_total = Counter(
     "dlq_messages_total",
     "Total number of DLQ messages"
 )
-
 
 clickhouse_records_counter = Counter(
     "records_to_clickhouse_total",
